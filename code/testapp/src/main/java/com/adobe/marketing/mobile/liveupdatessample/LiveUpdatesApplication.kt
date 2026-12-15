@@ -12,6 +12,7 @@
 package com.adobe.marketing.mobile.liveupdatessample
 
 import android.app.Application
+import android.content.Context
 import android.content.Intent
 import android.util.Log
 import com.adobe.marketing.mobile.Assurance
@@ -28,16 +29,9 @@ import com.adobe.marketing.mobile.messaging.liveupdate.LiveUpdates
 import com.google.firebase.messaging.FirebaseMessaging
 
 class LiveUpdatesApplication : Application() {
-    // Fill these in with your own Data Collection (Tags) mobile property's environment file
-    // IDs before running this sample app - see Data Collection UI > your property > Environments.
-    private val ENVIRONMENT_FILE_ID = ""
-    private val STAGING_APP_ID = ""
-
     // Fill in with your own Assurance session URL (from Assurance > Create Session) to
     // debug this sample app with Assurance.
     private val ASSURANCE_SESSION_URL = ""
-
-    private val STAGING = true
 
     override fun onCreate() {
         super.onCreate()
@@ -56,19 +50,13 @@ class LiveUpdatesApplication : Application() {
             Assurance.EXTENSION
         )
         MobileCore.registerExtensions(extensions) {
-            if (STAGING) {
-                MobileCore.configureWithAppID(STAGING_APP_ID)
-                MobileCore.updateConfiguration(
-                    hashMapOf("edge.environment" to "int") as Map<String, Any>
-                )
-            } else {
-                MobileCore.configureWithAppID(ENVIRONMENT_FILE_ID)
+            // The launch (environment file) ID is entered on the home screen and persisted;
+            // re-apply it on subsequent cold starts.
+            // Lifecycle starts only once configured; the home screen starts it after the first ID.
+            getSavedLaunchId(this)?.let {
+                applyLaunchId(it, getSavedStaging(this))
+                MobileCore.lifecycleStart(null)
             }
-            MobileCore.lifecycleStart(null)
-
-            // Primary identity demonstration. AJO uses this to correlate server-side
-            // reporting and inbound campaigns. Replace the placeholder address with the
-            // identifier your app authenticates the user with.
         }
         MobileCore.addPlugins(LiveUpdatePlugin(SampleLiveUpdateStyleProvider(applicationContext)))
         if(ASSURANCE_SESSION_URL.isNotEmpty())
@@ -166,7 +154,42 @@ class LiveUpdatesApplication : Application() {
                 }
             }
     }
-    private companion object {
-        const val TAG = "LiveUpdateSample"
+    companion object {
+        private const val TAG = "LiveUpdateSample"
+        private const val PREFS = "live_updates_sample"
+        private const val KEY_LAUNCH_ID = "launch_id"
+        private const val KEY_STAGING = "staging"
+
+        fun getSavedLaunchId(context: Context): String? =
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getString(KEY_LAUNCH_ID, null)?.takeIf { it.isNotBlank() }
+
+        fun saveLaunchId(context: Context, launchId: String) {
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .edit().putString(KEY_LAUNCH_ID, launchId).apply()
+        }
+
+        fun getSavedStaging(context: Context): Boolean =
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getBoolean(KEY_STAGING, true)
+
+        fun saveStaging(context: Context, staging: Boolean) {
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .edit().putBoolean(KEY_STAGING, staging).apply()
+        }
+
+        /**
+         * Configures the SDK with the given launch (environment file) ID. [staging] routes Edge
+         * to the int environment; when off, any previous programmatic override is cleared.
+         */
+        fun applyLaunchId(launchId: String, staging: Boolean) {
+            if (!staging) MobileCore.clearUpdatedConfiguration()
+            MobileCore.configureWithAppID(launchId)
+            if (staging) {
+                MobileCore.updateConfiguration(
+                    hashMapOf("edge.environment" to "int") as Map<String, Any>
+                )
+            }
+        }
     }
 }

@@ -40,7 +40,9 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
@@ -59,7 +61,10 @@ import androidx.compose.ui.unit.dp
 import com.adobe.marketing.mobile.Assurance
 import com.adobe.marketing.mobile.Messaging
 import com.adobe.marketing.mobile.MobileCore
+import com.adobe.marketing.mobile.edge.identity.AuthenticatedState
 import com.adobe.marketing.mobile.edge.identity.Identity
+import com.adobe.marketing.mobile.edge.identity.IdentityItem
+import com.adobe.marketing.mobile.edge.identity.IdentityMap
 import com.adobe.marketing.mobile.messaging.liveupdate.LiveUpdatePayload
 import com.adobe.marketing.mobile.messaging.liveupdate.LiveUpdates
 import com.google.firebase.messaging.FirebaseMessaging
@@ -91,9 +96,15 @@ class MainActivity : ComponentActivity() {
     // Synced identities, ECID first. Populated from Identity.getIdentities(...).
     private var identities by mutableStateOf<List<IdentityRow>>(emptyList())
 
+    // Launch (environment file) ID entered on the home screen; null until configured.
+    private var launchId by mutableStateOf<String?>(null)
+    private var staging by mutableStateOf(true)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // LiveUpdate wiring lives in LiveUpdatesApplication.onCreate.
+        launchId = LiveUpdatesApplication.getSavedLaunchId(applicationContext)
+        staging = LiveUpdatesApplication.getSavedStaging(applicationContext)
         requestNotificationPermission()
         fetchFcmToken()
 
@@ -116,6 +127,10 @@ class MainActivity : ComponentActivity() {
                     LiveUpdateInfoScreen(
                         fcmToken = fcmToken,
                         identities = identities,
+                        launchId = launchId,
+                        staging = staging,
+                        onLaunchIdSet = { id, useStaging -> applyEnteredLaunchId(id, useStaging) },
+                        onEmailSubmit = { submitEmail(it) },
                         onOpenTopics = { showTopics = true }
                     )
                 }
@@ -125,7 +140,43 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (launchId != null) fetchIdentities()
+    }
+
+    private fun applyEnteredLaunchId(id: String, useStaging: Boolean) {
+        val trimmed = id.trim()
+        if (trimmed.isEmpty()) return
+        val firstConfiguration = launchId == null
+        LiveUpdatesApplication.saveLaunchId(applicationContext, trimmed)
+        LiveUpdatesApplication.saveStaging(applicationContext, useStaging)
+        LiveUpdatesApplication.applyLaunchId(trimmed, useStaging)
+        launchId = trimmed
+        staging = useStaging
+        // The application skips lifecycleStart on a fresh install with no saved ID.
+        if (firstConfiguration) MobileCore.lifecycleStart(null)
         fetchIdentities()
+    }
+
+    /**
+     * Replaces any synced Email identity with [email] (so only one primary email is ever
+     * present), then refreshes the identities card once the update has been processed.
+     */
+    private fun submitEmail(email: String) {
+        val trimmed = email.trim()
+        if (trimmed.isEmpty()) return
+        Identity.getIdentities { current ->
+            current?.getIdentityItemsForNamespace("Email")?.forEach {
+                if (it.id != trimmed) Identity.removeIdentity(it, "Email")
+            }
+            val map = IdentityMap().apply {
+                addItem(IdentityItem(trimmed, AuthenticatedState.AUTHENTICATED, true), "Email")
+            }
+            Identity.updateIdentities(map)
+            // Events are processed in order, so this read reflects the update above.
+            fetchIdentities {
+                Toast.makeText(this, "Identities updated with $trimmed", Toast.LENGTH_SHORT).show()
+            }
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -190,7 +241,7 @@ class MainActivity : ComponentActivity() {
      * (alphabetically). The callback runs on a background thread, so state is updated on
      * the main thread.
      */
-    private fun fetchIdentities() {
+    private fun fetchIdentities(onRefreshed: (() -> Unit)? = null) {
         Identity.getIdentities { identityMap ->
             if (identityMap == null) return@getIdentities
             val ordered = mutableListOf<IdentityRow>()
@@ -207,7 +258,10 @@ class MainActivity : ComponentActivity() {
                         ordered.add(IdentityRow(namespace, it.id, it.isPrimary))
                     }
                 }
-            runOnUiThread { identities = ordered }
+            runOnUiThread {
+                identities = ordered
+                onRefreshed?.invoke()
+            }
         }
     }
 }
@@ -217,6 +271,10 @@ class MainActivity : ComponentActivity() {
 private fun LiveUpdateInfoScreen(
     fcmToken: String?,
     identities: List<IdentityRow>,
+    launchId: String?,
+    staging: Boolean,
+    onLaunchIdSet: (String, Boolean) -> Unit,
+    onEmailSubmit: (String) -> Unit,
     onOpenTopics: () -> Unit
 ) {
     val context = LocalContext.current
@@ -241,6 +299,12 @@ private fun LiveUpdateInfoScreen(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
+            LaunchIdCard(
+                savedLaunchId = launchId,
+                savedStaging = staging,
+                onLaunchIdSet = onLaunchIdSet
+            )
+
             ElevatedCard(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(16.dp)) {
                     Text(
@@ -295,14 +359,55 @@ private fun LiveUpdateInfoScreen(
                 modifier = Modifier.fillMaxWidth()
             ) { Text("Connect Assurance (Quick Connect)") }
 
-            IdentitiesCard(identities = identities)
+            if (launchId != null) {
+                IdentitiesCard(identities = identities, onEmailSubmit = onEmailSubmit)
+            }
         }
     }
 }
 
 @Composable
-private fun IdentitiesCard(identities: List<IdentityRow>) {
+private fun LaunchIdCard(
+    savedLaunchId: String?,
+    savedStaging: Boolean,
+    onLaunchIdSet: (String, Boolean) -> Unit
+) {
+    var input by remember(savedLaunchId) { mutableStateOf(savedLaunchId ?: "") }
+    var useStaging by remember(savedStaging) { mutableStateOf(savedStaging) }
+    ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Text("Launch environment file ID", style = MaterialTheme.typography.titleMedium)
+            Spacer(modifier = Modifier.height(8.dp))
+            OutlinedTextField(
+                value = input,
+                onValueChange = { input = it },
+                label = { Text("Launch ID") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = "Use int Edge environment (staging)",
+                    style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.weight(1f)
+                )
+                Switch(checked = useStaging, onCheckedChange = { useStaging = it })
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+            Button(
+                onClick = { onLaunchIdSet(input, useStaging) },
+                enabled = input.isNotBlank() &&
+                    (input.trim() != savedLaunchId || useStaging != savedStaging),
+                modifier = Modifier.fillMaxWidth()
+            ) { Text(if (savedLaunchId == null) "Set launch ID" else "Update launch ID") }
+        }
+    }
+}
+
+@Composable
+private fun IdentitiesCard(identities: List<IdentityRow>, onEmailSubmit: (String) -> Unit) {
     val context = LocalContext.current
+    var emailInput by remember { mutableStateOf("") }
     ElevatedCard(modifier = Modifier.fillMaxWidth()) {
         Column(modifier = Modifier.padding(16.dp)) {
             Text("Synced identities", style = MaterialTheme.typography.titleMedium)
@@ -344,6 +449,25 @@ private fun IdentitiesCard(identities: List<IdentityRow>) {
                     }
                 }
             }
+            val emailValid = android.util.Patterns.EMAIL_ADDRESS.matcher(emailInput.trim()).matches()
+            Spacer(modifier = Modifier.height(12.dp))
+            OutlinedTextField(
+                value = emailInput,
+                onValueChange = { emailInput = it },
+                label = { Text("Email") },
+                singleLine = true,
+                isError = emailInput.isNotBlank() && !emailValid,
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            Button(
+                onClick = {
+                    onEmailSubmit(emailInput)
+                    emailInput = ""
+                },
+                enabled = emailValid,
+                modifier = Modifier.fillMaxWidth()
+            ) { Text("Update identities") }
         }
     }
 }
