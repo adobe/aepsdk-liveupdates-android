@@ -59,6 +59,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 import com.adobe.marketing.mobile.Assurance
+import com.adobe.marketing.mobile.Edge
+import com.adobe.marketing.mobile.ExperienceEvent
 import com.adobe.marketing.mobile.Messaging
 import com.adobe.marketing.mobile.MobileCore
 import com.adobe.marketing.mobile.edge.identity.AuthenticatedState
@@ -172,6 +174,12 @@ class MainActivity : ComponentActivity() {
                 addItem(IdentityItem(trimmed, AuthenticatedState.AUTHENTICATED, true), "Email")
             }
             Identity.updateIdentities(map)
+            // updateIdentities only changes the local identity map; it reaches the profile
+            // inside the next Edge request, so send one now.
+            val identityEvent = ExperienceEvent.Builder()
+                .setXdmSchema(mapOf("eventType" to "application.identityUpdate"))
+                .build()
+            Edge.sendEvent(identityEvent, null)
             // Events are processed in order, so this read reflects the update above.
             fetchIdentities {
                 Toast.makeText(this, "Identities updated with $trimmed", Toast.LENGTH_SHORT).show()
