@@ -17,6 +17,8 @@ import android.content.Intent
 import android.util.Log
 import com.adobe.marketing.mobile.Assurance
 import com.adobe.marketing.mobile.Edge
+import com.adobe.marketing.mobile.EventSource
+import com.adobe.marketing.mobile.EventType
 import com.adobe.marketing.mobile.Lifecycle
 import com.adobe.marketing.mobile.LoggingMode
 import com.adobe.marketing.mobile.Messaging
@@ -29,10 +31,6 @@ import com.adobe.marketing.mobile.messaging.liveupdate.LiveUpdates
 import com.google.firebase.messaging.FirebaseMessaging
 
 class LiveUpdatesApplication : Application() {
-    // Fill in with your own Assurance session URL (from Assurance > Create Session) to
-    // debug this sample app with Assurance.
-    private val ASSURANCE_SESSION_URL = ""
-
     override fun onCreate() {
         super.onCreate()
 
@@ -42,25 +40,10 @@ class LiveUpdatesApplication : Application() {
         // placeholder drawable with the app's own resource (for example R.drawable.ic_notification).
         MobileCore.setSmallIconResourceID(android.R.drawable.ic_popup_reminder)
 
-        val extensions = listOf(
-            Messaging.EXTENSION,
-            Identity.EXTENSION,
-            Lifecycle.EXTENSION,
-            Edge.EXTENSION,
-            Assurance.EXTENSION
-        )
-        MobileCore.registerExtensions(extensions) {
-            // The launch (environment file) ID is entered on the home screen and persisted;
-            // re-apply it on subsequent cold starts.
-            // Lifecycle starts only once configured; the home screen starts it after the first ID.
-            getSavedLaunchId(this)?.let {
-                applyLaunchId(it, getSavedStaging(this))
-                MobileCore.lifecycleStart(null)
-            }
-        }
+        // Extensions are registered only once a launch ID exists (see registerAndConfigure), so
+        // no event is queued against an empty configuration on a fresh install.
+        getSavedLaunchId(this)?.let { registerAndConfigure(it, getSavedStaging(this)) }
         MobileCore.addPlugins(LiveUpdatePlugin(SampleLiveUpdateStyleProvider(applicationContext)))
-        if(ASSURANCE_SESSION_URL.isNotEmpty())
-            Assurance.startSession(ASSURANCE_SESSION_URL)
         val dismissedStore = DismissedLiveUpdateStore(applicationContext)
         LiveUpdates.setLiveUpdateInterceptor(
             SampleLiveUpdateInterceptor(applicationContext, dismissedStore)
@@ -160,6 +143,48 @@ class LiveUpdatesApplication : Application() {
         private const val KEY_LAUNCH_ID = "launch_id"
         private const val KEY_STAGING = "staging"
 
+        // Fill in with your own Assurance session URL (from Assurance > Create Session) to
+        // debug this sample app with Assurance.
+        private const val ASSURANCE_SESSION_URL = ""
+
+        @Volatile
+        private var extensionsRegistered = false
+
+        // Messaging judges each event against the configuration as of dispatch. On a fresh
+        // install the SDK's own startup events are dispatched while the configuration is still
+        // empty, which blocks Messaging's queue for good. So on a fresh install Messaging is
+        // registered only after the first configuration has loaded, and the push token and
+        // lifecycle are held until then.
+        private var configurationLoaded = false
+        private var messagingDeferred = false
+        private var pushReady = false
+        private var pendingPushToken: String? = null
+
+        @Synchronized
+        fun syncPushToken(token: String) {
+            if (pushReady) MobileCore.setPushIdentifier(token)
+            else pendingPushToken = token
+        }
+
+        @Synchronized
+        private fun onConfigurationLoaded() {
+            if (configurationLoaded) return
+            configurationLoaded = true
+            if (messagingDeferred) {
+                MobileCore.registerExtensions(listOf(Messaging.EXTENSION)) { finishStartup() }
+            } else {
+                finishStartup()
+            }
+        }
+
+        @Synchronized
+        private fun finishStartup() {
+            MobileCore.lifecycleStart(null)
+            pushReady = true
+            pendingPushToken?.let { MobileCore.setPushIdentifier(it) }
+            pendingPushToken = null
+        }
+
         fun getSavedLaunchId(context: Context): String? =
             context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                 .getString(KEY_LAUNCH_ID, null)?.takeIf { it.isNotBlank() }
@@ -176,6 +201,37 @@ class LiveUpdatesApplication : Application() {
         fun saveStaging(context: Context, staging: Boolean) {
             context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                 .edit().putBoolean(KEY_STAGING, staging).apply()
+        }
+
+        /**
+         * Applies [launchId]. The first call also registers the extensions; later calls only
+         * reconfigure. [deferMessaging] is for a fresh install with no saved configuration.
+         */
+        @Synchronized
+        fun registerAndConfigure(launchId: String, staging: Boolean, deferMessaging: Boolean = false) {
+            if (extensionsRegistered) {
+                applyLaunchId(launchId, staging)
+                return
+            }
+            extensionsRegistered = true
+            messagingDeferred = deferMessaging
+            val extensions = listOfNotNull(
+                Messaging.EXTENSION.takeUnless { deferMessaging },
+                Identity.EXTENSION,
+                Lifecycle.EXTENSION,
+                Edge.EXTENSION,
+                Assurance.EXTENSION
+            )
+            MobileCore.registerExtensions(extensions) {
+                MobileCore.registerEventListener(
+                    EventType.CONFIGURATION,
+                    EventSource.RESPONSE_CONTENT
+                ) { event ->
+                    if (!event.eventData.isNullOrEmpty()) onConfigurationLoaded()
+                }
+                applyLaunchId(launchId, staging)
+                if (ASSURANCE_SESSION_URL.isNotEmpty()) Assurance.startSession(ASSURANCE_SESSION_URL)
+            }
         }
 
         /**

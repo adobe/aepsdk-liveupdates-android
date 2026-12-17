@@ -148,14 +148,11 @@ class MainActivity : ComponentActivity() {
     private fun applyEnteredLaunchId(id: String, useStaging: Boolean) {
         val trimmed = id.trim()
         if (trimmed.isEmpty()) return
-        val firstConfiguration = launchId == null
         LiveUpdatesApplication.saveLaunchId(applicationContext, trimmed)
         LiveUpdatesApplication.saveStaging(applicationContext, useStaging)
-        LiveUpdatesApplication.applyLaunchId(trimmed, useStaging)
+        LiveUpdatesApplication.registerAndConfigure(trimmed, useStaging, deferMessaging = true)
         launchId = trimmed
         staging = useStaging
-        // The application skips lifecycleStart on a fresh install with no saved ID.
-        if (firstConfiguration) MobileCore.lifecycleStart(null)
         fetchIdentities()
     }
 

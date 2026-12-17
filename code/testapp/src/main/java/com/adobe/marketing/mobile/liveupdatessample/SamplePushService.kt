@@ -55,7 +55,7 @@ class SamplePushService : FirebaseMessagingService() {
 
     override fun onNewToken(token: String) {
         super.onNewToken(token)
-        MobileCore.setPushIdentifier(token)
+        LiveUpdatesApplication.syncPushToken(token)
     }
 
     override fun onMessageReceived(message: RemoteMessage) {
